@@ -1,0 +1,5 @@
+.DS_Store
+*.d.ts
+jsconfig.json
+mods/sheet-tabs-guarded/bin/cmdwatch
+mods/reply-quote/bin/clip

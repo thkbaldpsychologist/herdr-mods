@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Continue in…",
+  "overlay": { "kind": "dialog", "width": 700, "height": 680 },
+  "palette": [
+    { "title": "Continue in another agent…", "command": "mod.open", "args": { "name": "continue-in" }, "words": "handoff teleport swap agent claude codex antigravity resume new task" }
+  ]
+}

@@ -1,0 +1,16 @@
+Guarded, a Herdr layout
+Copyright 2026 thkbaldpsychologist
+
+This repository includes files derived from the Herdr desktop app (https://github.com/herdrdev/herdr-app), which is
+licensed under the Apache License, Version 2.0. All of these were changed:
+
+- mods/sheet-side-guarded is a modified copy of Herdr's `sheet-side` mod (version 0.1.21).
+- mods/sheet-tabs-guarded is a modified copy of `sheet-tabs` (version 0.1.21); its foot-left.svg, foot-right.svg and
+  preview.svg are unmodified.
+- mods/sheet-pane-guarded is a modified copy of `sheet-pane` (version 0.1.21).
+- mods/menu-guarded is a modified copy of `menu` (version 0.1.21).
+- mods/picker-guarded/main.js is a modified copy of `picker` (version 0.1.21).
+- layouts/guarded.json is a modified copy of the `main` layout (version 0.1.21).
+
+mods/deploys/yaml.js is a bundle of the `yaml` package by Eemeli Aro (https://github.com/eemeli/yaml), under the ISC
+licence in mods/deploys/yaml.LICENSE.
