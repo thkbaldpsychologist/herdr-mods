@@ -1,5 +1,7 @@
 # Guarded: a Herdr layout for running several coding agents
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 A layout and thirteen mods for the [Herdr](https://herdr.dev) desktop app, made for one person running Claude Code,
 Codex and Antigravity side by side, on this Mac and on other machines.
 
@@ -69,4 +71,4 @@ Nothing is sent to me or to a server of mine.
 
 ## Licence
 
-Apache-2.0. Parts are modified copies of Herdr's own mods; see [NOTICE](NOTICE).
+[MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE) (`LicenseRef-MITNC-1.0`) for all original work and modifications. Parts are modified copies of Herdr's own mods under [Apache-2.0](LICENSE-APACHE-2.0) (and bundled `yaml` under ISC); see [NOTICE](NOTICE).
