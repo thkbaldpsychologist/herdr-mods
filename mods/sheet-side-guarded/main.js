@@ -2,7 +2,8 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, keys, layout, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
-import { AgentList, groupedBySpace } from "./agents.js";
+import { AgentList, allAgents } from "./agents.js";
+import { SORT_MODES, agentSortMode } from "./org.js";
 import { hintsOn, keyFor, keycap, attentionQueue, hintBadge } from "./hints.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
@@ -62,7 +63,7 @@ export default class SheetSide extends View {
   // "Agents 12": the window has no status row to count them. Grouped by space, no
   // "Needs you" group says how many need you, so the heading does.
   agentsTitle(t) {
-    const list = agents();
+    const list = allAgents();
     // Agents that ask something, plus actions auto mode blocked (the approvals mod's list): all answered in Approvals.
     const needs = list.filter(a => a.status === "blocked").length + (shared("approvals.pending") ?? []).filter(i => i.kind === "denied").length;
     // Holding ⌘: the key that walks through what needs you, and how much is waiting.
@@ -146,17 +147,23 @@ export default class SheetSide extends View {
   }
 
   agentList(t, narrow, width) {
-    const grouped = groupedBySpace();
-    const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
-      `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
-      () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
+    const mode = SORT_MODES.find(m => m.id === agentSortMode()) ?? SORT_MODES[0];
+    const newFolder = this.button(t, "sheet-new-agent-folder", "folder-plus", "New folder",
+      () => openOverlay({ mod: "sheet-side-guarded", kind: "dialog", width: 400, props: { menu: "folder-edit" } }));
+    const sort = this.button(t, "sheet-agent-sort", mode.icon,
+      `Agents view: ${mode.label}`,
+      () => openOverlay({ mod: "sheet-side-guarded", kind: "popup", width: 220, props: { menu: "agents-sort" } }));
     return v_flex().size_full().min_h(0).text_size(13)
-      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6).child(sort)))
-      .when(!narrow && agents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
+      .on_window_mouse_move((e, cx) => this.agents.onWindowMouseMove(e, cx))
+      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t)).mx(8).mt(6)
+        .child(h_flex().gap(2).items_center().child(newFolder).child(sort))))
+      .when(!narrow && allAgents().length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
-        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow, width)))
+        .overflow_y_scrollbar().mode("hover")
+        .on_mouse_up("left", (_e, cx) => this.agents.onListMouseUp(cx))
+        .children(this.agents.rows(t, narrow, width)))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

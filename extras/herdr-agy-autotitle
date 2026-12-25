@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""Auto-title Herdr (herdr-app / herdr-core) tabs running Antigravity CLI (agy).
+
+Reads live agy processes from herdr-core terminals, resolves each process's active
+conversation ID via its open presence lock FD, looks up the conversation title in
+Antigravity's conversation_summaries.db, and updates unnamed or daemon-managed tabs
+in the `herdr-app` document via CAS `doc.set`.
+
+Manual tab names are preserved: if a tab already has a name that this daemon did not
+write (or if the user renames a daemon-titled tab), it is left untouched unless the
+user clears the tab name back to empty.
+"""
+
+from __future__ import annotations
+
+import copy
+import glob
+import json
+import logging
+import os
+import re
+import signal
+import socket
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SOCKET_PATH = os.environ.get(
+    "HC_TERMINAL_SOCKET",
+    f"/run/user/{os.getuid()}/herdr-core/default.sock",
+)
+AGY_DB_PATH = Path(
+    os.environ.get(
+        "ANTIGRAVITY_APP_DATA_DIR",
+        str(Path.home() / ".gemini" / "antigravity-cli"),
+    )
+) / "conversation_summaries.db"
+STATE_DIR = Path.home() / ".local" / "state" / "herdr-agy-autotitle"
+STATE_FILE = STATE_DIR / "state.json"
+
+POLL_INTERVAL_SEC = float(os.environ.get("HERDR_AGY_AUTOTITLE_POLL_SEC", "2.0"))
+MAX_TITLE_LEN = int(os.environ.get("HERDR_AGY_AUTOTITLE_MAX_LEN", "48"))
+
+IGNORED_TITLES = {
+    "",
+    "new conversation",
+    "new chat",
+    "untitled",
+    "untitled conversation",
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stdout,
+)
+log = logging.getLogger("herdr-agy-autotitle")
+
+_running = True
+
+
+def _handle_signal(signum: int, _frame: Any) -> None:
+    global _running
+    log.info("Received signal %s, shutting down", signum)
+    _running = False
+
+
+class HerdrCoreClient:
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+        self._sock: socket.socket | None = None
+        self._file: Any = None
+        self._next_id = 1
+
+    def close(self) -> None:
+        if self._file is not None:
+            try:
+                self._file.close()
+            except OSError:
+                pass
+            self._file = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def connect(self) -> None:
+        self.close()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
+        sock.connect(self.socket_path)
+        self._sock = sock
+        self._file = sock.makefile("rwb", buffering=0)
+        self.rpc("hello", {"client": "herdr-agy-autotitle", "version": "0.1.0"})
+
+    def rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if self._sock is None or self._file is None:
+            self.connect()
+        req_id = self._next_id
+        self._next_id += 1
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            self._file.write(raw)
+            while True:
+                line = self._file.readline()
+                if not line:
+                    raise ConnectionError("herdr-core socket closed")
+                msg = json.loads(line.decode("utf-8"))
+                # Skip unsolicited notifications if any arrive
+                if "id" not in msg:
+                    continue
+                if msg.get("id") != req_id:
+                    continue
+                if "error" in msg:
+                    raise RpcError(msg["error"])
+                return msg.get("result")
+        except (OSError, ConnectionError, json.JSONDecodeError):
+            self.close()
+            raise
+
+
+class RpcError(Exception):
+    def __init__(self, err: dict[str, Any]) -> None:
+        super().__init__(str(err))
+        self.err = err
+
+    @property
+    def kind(self) -> str:
+        data = self.err.get("data")
+        if isinstance(data, dict):
+            return str(data.get("kind", ""))
+        return ""
+
+
+def load_state() -> dict[str, str]:
+    try:
+        with STATE_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        managed = data.get("managed_tabs", {})
+        if isinstance(managed, dict):
+            return {str(k): str(v) for k, v in managed.items()}
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("Failed to load state %s: %s", STATE_FILE, exc)
+    return {}
+
+
+def save_state(managed_tabs: dict[str, str]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump({"managed_tabs": managed_tabs}, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, STATE_FILE)
+
+
+def sanitize_title(raw: str) -> str:
+    cleaned = re.sub(r"\s+", " ", raw.replace("\r", " ").replace("\n", " ")).strip()
+    if not cleaned or cleaned.lower() in IGNORED_TITLES:
+        return ""
+    if len(cleaned) > MAX_TITLE_LEN:
+        cleaned = cleaned[: MAX_TITLE_LEN - 1].rstrip() + "…"
+    return cleaned
+
+
+def find_agy_pids_for_terminal(term: dict[str, Any]) -> list[int]:
+    pids: list[int] = []
+    fg = term.get("foreground")
+    if isinstance(fg, dict):
+        fg_name = str(fg.get("name") or "")
+        fg_pid = fg.get("pid")
+        if fg_name == "agy" and isinstance(fg_pid, int):
+            pids.append(fg_pid)
+            return pids
+
+    # Fallback: walk process tree starting from terminal shell pid
+    root_pid = term.get("pid")
+    if not isinstance(root_pid, int):
+        return pids
+
+    queue = [root_pid]
+    seen: set[int] = set()
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip()
+            if comm == "agy":
+                pids.append(pid)
+        except OSError:
+            continue
+        for child_file in glob.glob(f"/proc/{pid}/task/*/children"):
+            try:
+                for tok in Path(child_file).read_text(encoding="utf-8").split():
+                    if tok.isdigit():
+                        queue.append(int(tok))
+            except OSError:
+                pass
+    return pids
+
+
+def conv_ids_for_pid(pid: int) -> list[str]:
+    conv_ids: list[str] = []
+    for fd_path in glob.glob(f"/proc/{pid}/fd/*"):
+        try:
+            target = os.readlink(fd_path)
+        except OSError:
+            continue
+        if "/antigravity-cli/presence/" in target and target.endswith(".lock"):
+            cid = os.path.basename(target)[:-5]
+            if cid and cid not in conv_ids:
+                conv_ids.append(cid)
+    return conv_ids
+
+
+def lookup_titles_from_db(conv_ids: list[str]) -> dict[str, tuple[str, int, str]]:
+    """Return {conv_id: (title, nesting_depth, last_modified_time)}."""
+    if not conv_ids or not AGY_DB_PATH.exists():
+        return {}
+    uri = f"file:{AGY_DB_PATH}?mode=ro"
+    out: dict[str, tuple[str, int, str]] = {}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=1.5)
+        cur = conn.cursor()
+        placeholders = ",".join("?" for _ in conv_ids)
+        rows = cur.execute(
+            f"""
+            SELECT conversation_id, title, nesting_depth, last_modified_time
+            FROM conversation_summaries
+            WHERE conversation_id IN ({placeholders})
+            """,
+            conv_ids,
+        ).fetchall()
+        for cid, title, depth, mtime in rows:
+            out[str(cid)] = (str(title or ""), int(depth or 0), str(mtime or ""))
+    except sqlite3.Error as exc:
+        log.warning("SQLite read error: %s", exc)
+    finally:
+        if conn is not None:
+            conn.close()
+    return out
+
+
+def _parse_flag_value(argv: list[str], flags: tuple[str, ...]) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok in flags and i + 1 < len(argv):
+            val = tok_val = argv[i + 1].strip()
+            if tok_val and not tok_val.startswith("-"):
+                return val
+        for flag in flags:
+            if tok.startswith(flag + "="):
+                val = tok.split("=", 1)[1].strip()
+                if val:
+                    return val
+    return None
+
+
+def _load_persist_sessions() -> dict[str, dict[str, Any]]:
+    persist_file = Path.home() / ".local" / "state" / "herdr-persist" / "sessions.json"
+    try:
+        data = json.loads(persist_file.read_text(encoding="utf-8"))
+        terms = data.get("terminals")
+        if isinstance(terms, dict):
+            return terms
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def resolve_agy_titles(terminals: list[dict[str, Any]]) -> dict[str, str]:
+    """Return {terminal_address: sanitized_title} for live agy terminals."""
+    term_conv_ids: dict[str, list[str]] = {}
+    status_title_fallback: dict[str, str] = {}
+    all_conv_ids: set[str] = set()
+    persist_sessions = _load_persist_sessions()
+
+    for term in terminals:
+        if term.get("state") != "live":
+            continue
+        addr = term.get("address")
+        if not isinstance(addr, str):
+            continue
+        status = term.get("status")
+        fg = term.get("foreground")
+        is_agy = (
+            (isinstance(fg, dict) and fg.get("name") == "agy")
+            or (isinstance(status, dict) and status.get("app") == "antigravity")
+        )
+        if not is_agy:
+            continue
+        cids: list[str] = []
+        if isinstance(fg, dict) and isinstance(fg.get("argv"), list):
+            argv_cid = _parse_flag_value(
+                [str(x) for x in fg["argv"]],
+                ("-r", "--conversation", "--resume"),
+            )
+            if argv_cid:
+                cids.append(argv_cid)
+        for pid in find_agy_pids_for_terminal(term):
+            for cid in conv_ids_for_pid(pid):
+                if cid not in cids:
+                    cids.append(cid)
+        if not cids:
+            saved = persist_sessions.get(addr)
+            if isinstance(saved, dict) and saved.get("agent") == "agy" and saved.get("session_id"):
+                cids.append(str(saved["session_id"]))
+        if cids:
+            term_conv_ids[addr] = cids
+            all_conv_ids.update(cids)
+        if isinstance(status, dict):
+            st_title = sanitize_title(str(status.get("title") or ""))
+            if st_title and st_title.lower() != "agy":
+                status_title_fallback[addr] = st_title
+
+    db_rows = lookup_titles_from_db(sorted(all_conv_ids))
+    titles: dict[str, str] = {}
+
+    for addr, cids in term_conv_ids.items():
+        candidates: list[tuple[int, str, str]] = []
+        for cid in cids:
+            row = db_rows.get(cid)
+            if not row:
+                continue
+            raw_title, depth, mtime = row
+            title = sanitize_title(raw_title)
+            if title:
+                # Prefer root conversations (depth 0), then newest mtime
+                candidates.append((depth, mtime, title))
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], "" if item[1] == "" else item[1]))
+            # Lowest depth first; among equal depth, pick latest mtime
+            min_depth = candidates[0][0]
+            same_depth = [c for c in candidates if c[0] == min_depth]
+            same_depth.sort(key=lambda item: item[1], reverse=True)
+            titles[addr] = same_depth[0][2]
+
+    for addr, st_title in status_title_fallback.items():
+        if addr not in titles:
+            titles[addr] = st_title
+
+    return titles
+
+
+def collect_tab_terminals(node: Any) -> list[str]:
+    result: list[str] = []
+    if not isinstance(node, dict):
+        return result
+    content = node.get("content")
+    if isinstance(content, dict):
+        term = content.get("terminal")
+        if isinstance(term, str) and term:
+            result.append(term)
+    children = node.get("children")
+    if isinstance(children, list):
+        for child in children:
+            result.extend(collect_tab_terminals(child))
+    return result
+
+
+def pick_tab_title(
+    tab_terminals: list[str],
+    agy_titles: dict[str, str],
+    terms_by_addr: dict[str, dict[str, Any]],
+) -> str | None:
+    matched = [addr for addr in tab_terminals if addr in agy_titles]
+    if not matched:
+        return None
+    if len(matched) == 1:
+        return agy_titles[matched[0]]
+
+    def rank(addr: str) -> tuple[int, int]:
+        t = terms_by_addr.get(addr, {})
+        st = t.get("status")
+        state = st.get("state") if isinstance(st, dict) else ""
+        priority = 2 if state in ("working", "blocked") else 1
+        status_ms = int(t.get("status_ms") or 0)
+        return (priority, status_ms)
+
+    best = max(matched, key=rank)
+    return agy_titles[best]
+
+
+def reconcile_once(client: HerdrCoreClient, managed_tabs: dict[str, str]) -> bool:
+    """Sync agy chat titles into herdr-app doc. Returns True if managed_tabs changed."""
+    res = client.rpc("terminal.list", {"all": False})
+    raw_terminals = res.get("terminals", []) if isinstance(res, dict) else []
+    if not isinstance(raw_terminals, list):
+        return False
+
+    full_terminals: list[dict[str, Any]] = []
+    terms_by_addr: dict[str, dict[str, Any]] = {}
+    for term in raw_terminals:
+        if not isinstance(term, dict):
+            continue
+        addr = term.get("address")
+        if not isinstance(addr, str):
+            continue
+        full_terminals.append(term)
+        terms_by_addr[addr] = term
+
+    agy_titles = resolve_agy_titles(full_terminals)
+    state_dirty = False
+
+    for attempt in range(3):
+        doc_res = client.rpc("doc.get", {"name": "herdr-app"})
+        if not isinstance(doc_res, dict):
+            return state_dirty
+        version = doc_res.get("version", 0)
+        value = doc_res.get("value")
+        if not isinstance(value, dict) or not isinstance(value.get("spaces"), list):
+            return state_dirty
+
+        updated = copy.deepcopy(value)
+        doc_changed = False
+        live_tab_ids: set[str] = set()
+        pending_managed_updates: dict[str, str] = {}
+        pending_managed_removals: set[str] = set()
+        rename_logs: list[tuple[str, str, str]] = []
+
+        for space in updated["spaces"]:
+            if not isinstance(space, dict):
+                continue
+            tabs = space.get("tabs")
+            if not isinstance(tabs, list):
+                continue
+            for tab in tabs:
+                if not isinstance(tab, dict):
+                    continue
+                tab_id = tab.get("id")
+                if not isinstance(tab_id, str) or not tab_id:
+                    continue
+                live_tab_ids.add(tab_id)
+
+                current_name = str(tab.get("name") or "")
+                managed_name = managed_tabs.get(tab_id)
+
+                # If user manually renamed a tab we previously managed, stop managing it
+                if managed_name is not None and current_name != "" and current_name != managed_name:
+                    pending_managed_removals.add(tab_id)
+                    continue
+
+                # Respect existing manual names
+                if current_name != "" and managed_name is None:
+                    continue
+
+                tab_terms = collect_tab_terminals(tab.get("root"))
+                desired = pick_tab_title(tab_terms, agy_titles, terms_by_addr)
+                if not desired:
+                    continue
+
+                if desired != current_name:
+                    tab["name"] = desired
+                    doc_changed = True
+                    pending_managed_updates[tab_id] = desired
+                    rename_logs.append((tab_id, current_name, desired))
+                elif managed_name != desired:
+                    pending_managed_updates[tab_id] = desired
+
+        # Prune closed tabs from state
+        for stale_id in list(managed_tabs.keys()):
+            if stale_id not in live_tab_ids:
+                pending_managed_removals.add(stale_id)
+
+        if doc_changed:
+            try:
+                client.rpc(
+                    "doc.set",
+                    {"name": "herdr-app", "value": updated, "version": version},
+                )
+            except RpcError as exc:
+                if exc.kind == "conflict" and attempt < 2:
+                    log.info("CAS conflict on herdr-app doc (v%s), retrying", version)
+                    continue
+                raise
+
+            for tab_id, old_name, new_name in rename_logs:
+                log.info("Titled tab %s: %r -> %r", tab_id, old_name, new_name)
+
+        for tab_id in pending_managed_removals:
+            if tab_id in managed_tabs:
+                del managed_tabs[tab_id]
+                state_dirty = True
+        for tab_id, title in pending_managed_updates.items():
+            if managed_tabs.get(tab_id) != title:
+                managed_tabs[tab_id] = title
+                state_dirty = True
+        break
+
+    return state_dirty
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    once = "--once" in sys.argv
+    managed_tabs = load_state()
+    client = HerdrCoreClient(SOCKET_PATH)
+    log.info(
+        "Starting herdr-agy-autotitle (socket=%s, db=%s, poll=%.1fs)",
+        SOCKET_PATH,
+        AGY_DB_PATH,
+        POLL_INTERVAL_SEC,
+    )
+
+    socket_missing = False
+    try:
+        while _running:
+            try:
+                if reconcile_once(client, managed_tabs):
+                    save_state(managed_tabs)
+                if socket_missing:
+                    log.info("Connected to herdr-core socket at %s", SOCKET_PATH)
+                    socket_missing = False
+            except FileNotFoundError:
+                if not socket_missing:
+                    log.info("Waiting for herdr-core socket at %s", SOCKET_PATH)
+                    socket_missing = True
+                client.close()
+            except Exception as exc:
+                log.warning("Reconcile error: %s", exc)
+                client.close()
+
+            if once:
+                break
+            time.sleep(5.0 if socket_missing else POLL_INTERVAL_SEC)
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

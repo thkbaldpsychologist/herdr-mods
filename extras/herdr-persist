@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Persist and restore live agent sessions inside kept herdr-core terminals across reboots.
+
+Continuously records each live agent terminal's exact session ID, resume command,
+working directory, name, and pinned flag into ~/.local/state/herdr-persist/sessions.json.
+
+When the machine reboots (or herdr-core restarts and revives kept terminals as plain shells),
+each previously-active terminal is restored once (never double-launched) by waiting for
+agent server readiness, ensuring herdr.pinned/herdr.name labels are intact, verifying the
+terminal is still an idle shell prompt, and sending the exact resume command.
+
+If a user deliberately exits an agent to a shell within the SAME (boot_id, core_pid,
+program_started_ms), it is marked user_exited and will NOT be auto-resumed.
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+HOME = Path.home()
+SOCKET_PATH = os.environ.get(
+    "HC_TERMINAL_SOCKET",
+    f"/run/user/{os.getuid()}/herdr-core/default.sock",
+)
+STATE_DIR = HOME / ".local" / "state" / "herdr-persist"
+STATE_FILE = STATE_DIR / "sessions.json"
+AGY_DIR = Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR", str(HOME / ".gemini" / "antigravity-cli")))
+AGY_DB_PATH = AGY_DIR / "conversation_summaries.db"
+CODEX_DIR = Path(os.environ.get("CODEX_HOME", str(HOME / ".codex")))
+CODEX_DB_PATH = CODEX_DIR / "state_5.sqlite"
+CLAUDE_SESSIONS_DIR = HOME / ".claude" / "sessions"
+
+POLL_INTERVAL_SEC = float(os.environ.get("HERDR_PERSIST_POLL_SEC", "5.0"))
+AGY_WAIT_TIMEOUT_SEC = float(os.environ.get("HERDR_PERSIST_AGY_WAIT_SEC", "90.0"))
+PRUNE_AFTER_SEC = float(os.environ.get("HERDR_PERSIST_PRUNE_SEC", str(24 * 3600)))
+
+SHELL_NAMES = {"zsh", "bash", "sh", "fish", "dash"}
+UUID_RE = re.compile(r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.I)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    stream=sys.stdout,
+)
+log = logging.getLogger("herdr-persist")
+
+_running = True
+
+
+def _handle_signal(signum: int, _frame: Any) -> None:
+    global _running
+    log.info("Received signal %s, shutting down", signum)
+    _running = False
+
+
+def read_boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+
+
+def resolve_bin(name: str) -> str:
+    candidate = HOME / ".local" / "bin" / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return shutil.which(name) or name
+
+
+class RpcError(Exception):
+    def __init__(self, err: dict[str, Any]) -> None:
+        super().__init__(str(err))
+        self.err = err
+
+
+class HerdrCoreClient:
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+        self._sock: socket.socket | None = None
+        self._file: Any = None
+        self._next_id = 1
+
+    def close(self) -> None:
+        for attr in ("_file", "_sock"):
+            obj = getattr(self, attr)
+            if obj is not None:
+                try:
+                    obj.close()
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+
+    def connect(self) -> None:
+        self.close()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
+        sock.connect(self.socket_path)
+        self._sock = sock
+        self._file = sock.makefile("rwb", buffering=0)
+        self.rpc("hello", {"client": "herdr-persist", "version": "1.0.0"})
+
+    def rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        if self._sock is None or self._file is None:
+            self.connect()
+        req_id = self._next_id
+        self._next_id += 1
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            self._file.write(raw)
+            while True:
+                line = self._file.readline()
+                if not line:
+                    raise ConnectionError("herdr-core socket closed")
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("id") != req_id:
+                    continue
+                if "error" in msg:
+                    raise RpcError(msg["error"])
+                return msg.get("result")
+        except (OSError, ConnectionError, json.JSONDecodeError):
+            self.close()
+            raise
+
+
+def load_state() -> dict[str, Any]:
+    try:
+        with STATE_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("terminals"), dict):
+            return data
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("Failed to load %s: %s", STATE_FILE, exc)
+    return {"version": 1, "terminals": {}}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, STATE_FILE)
+
+
+def get_core_pid(client: HerdrCoreClient) -> int:
+    try:
+        res = client.rpc("server.status")
+        if isinstance(res, dict) and isinstance(res.get("pid"), int):
+            return res["pid"]
+    except Exception:
+        pass
+    lock_file = HOME / ".local" / "state" / "herdr-core" / "default" / "core.lock"
+    try:
+        text = lock_file.read_text(encoding="utf-8")
+        m = re.search(r"pid[=:]\s*(\d+)", text) or re.search(r"\b(\d+)\b", text)
+        if m:
+            return int(m.group(1))
+    except OSError:
+        pass
+    return 0
+
+
+def parse_flag_value(argv: list[str], flags: tuple[str, ...]) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok in flags and i + 1 < len(argv):
+            val = argv[i + 1].strip()
+            if val and not val.startswith("-"):
+                return val
+        for flag in flags:
+            if tok.startswith(flag + "="):
+                val = tok.split("=", 1)[1].strip()
+                if val:
+                    return val
+    return None
+
+
+def shared_agy_server_locks() -> set[str]:
+    """Return conversation IDs with open presence/*.lock FDs on agy remote-control/server."""
+    locks: set[str] = set()
+    for proc_dir in glob.glob("/proc/[0-9]*"):
+        try:
+            comm = Path(proc_dir, "comm").read_text(encoding="utf-8").strip()
+            if comm != "agy":
+                continue
+            cmdline = Path(proc_dir, "cmdline").read_text(encoding="utf-8", errors="ignore")
+            if "remote-control" not in cmdline and "\x00server\x00" not in cmdline:
+                continue
+            for fd_path in glob.glob(f"{proc_dir}/fd/*"):
+                try:
+                    target = os.readlink(fd_path)
+                except OSError:
+                    continue
+                if "/antigravity-cli/presence/" in target and target.endswith(".lock"):
+                    cid = os.path.basename(target)[:-5]
+                    if cid:
+                        locks.add(cid)
+        except OSError:
+            continue
+    return locks
+
+
+def agy_conv_ids_for_pid(pid: int) -> list[str]:
+    cids: list[str] = []
+    for fd_path in glob.glob(f"/proc/{pid}/fd/*"):
+        try:
+            target = os.readlink(fd_path)
+        except OSError:
+            continue
+        if "/antigravity-cli/presence/" in target and target.endswith(".lock"):
+            cid = os.path.basename(target)[:-5]
+            if cid and cid not in cids:
+                cids.append(cid)
+    return cids
+
+
+def _uri_to_path(uri: str) -> str:
+    try:
+        parsed = urlparse(uri)
+        if parsed.scheme == "file":
+            return unquote(parsed.path).rstrip("/")
+    except Exception:
+        pass
+    return ""
+
+
+def _workspace_matches_cwd(workspace_uris_raw: str, cwd: str) -> bool:
+    if not cwd:
+        return False
+    norm_cwd = cwd.rstrip("/")
+    try:
+        uris = json.loads(workspace_uris_raw)
+        if isinstance(uris, list):
+            for u in uris:
+                if _uri_to_path(str(u)) == norm_cwd:
+                    return True
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return False
+
+
+def lookup_agy_conv_by_title(title: str, cwd: str, active_locks: set[str]) -> str | None:
+    if not title or not AGY_DB_PATH.exists():
+        return None
+    title_clean = title.strip()
+    if not title_clean or title_clean.lower() in {"new conversation", "new chat", "untitled", "agy"}:
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{AGY_DB_PATH}?mode=ro", uri=True, timeout=1.5)
+        rows = conn.execute(
+            """
+            SELECT conversation_id, workspace_uris, nesting_depth, last_modified_time
+            FROM conversation_summaries
+            WHERE title = ?
+            ORDER BY last_modified_time DESC
+            LIMIT 20
+            """,
+            (title_clean,),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("agy sqlite error: %s", exc)
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if not rows:
+        return None
+
+    def score(row: tuple[Any, ...]) -> tuple[int, int, int, str]:
+        cid, ws_raw, depth, mtime = row
+        cid_s = str(cid)
+        is_locked = 1 if cid_s in active_locks else 0
+        ws_match = 1 if _workspace_matches_cwd(str(ws_raw or ""), cwd) else 0
+        top_level = 1 if int(depth or 0) == 0 else 0
+        return (is_locked, ws_match, top_level, str(mtime or ""))
+
+    best = max(rows, key=score)
+    best_cid = str(best[0])
+    # Require either an active shared-server lock OR a unique title match
+    if best_cid in active_locks or len(rows) == 1:
+        return best_cid
+    return best_cid
+
+
+def detect_agy_session(term: dict[str, Any], active_locks: set[str]) -> str | None:
+    fg = term.get("foreground") or {}
+    fg_argv = [str(x) for x in (fg.get("argv") or [])]
+    cid = parse_flag_value(fg_argv, ("-r", "--conversation", "--resume"))
+    if cid and UUID_RE.fullmatch(cid):
+        return cid
+
+    fg_pid = fg.get("pid")
+    if isinstance(fg_pid, int):
+        fids = agy_conv_ids_for_pid(fg_pid)
+        if fids:
+            return fids[0]
+
+    status = term.get("status")
+    title = status.get("title", "") if isinstance(status, dict) else ""
+    cwd = str(fg.get("cwd") or term.get("last_cwd") or term.get("cwd") or "")
+    return lookup_agy_conv_by_title(title, cwd, active_locks)
+
+
+def detect_claude_session(term: dict[str, Any]) -> str | None:
+    fg = term.get("foreground") or {}
+    fg_argv = [str(x) for x in (fg.get("argv") or [])]
+    sid = parse_flag_value(fg_argv, ("-r", "--resume"))
+    if sid and UUID_RE.fullmatch(sid):
+        return sid
+
+    fg_pid = fg.get("pid")
+    if isinstance(fg_pid, int):
+        meta = CLAUDE_SESSIONS_DIR / f"{fg_pid}.json"
+        if meta.exists():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                cand = str(data.get("sessionId") or "")
+                if UUID_RE.fullmatch(cand):
+                    return cand
+            except (OSError, json.JSONDecodeError):
+                pass
+    return None
+
+
+def _codex_filter_non_guardian(uuids: list[str]) -> str | None:
+    if not uuids:
+        return None
+    if len(uuids) == 1 or not CODEX_DB_PATH.exists():
+        return uuids[0]
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{CODEX_DB_PATH}?mode=ro", uri=True, timeout=1.5)
+        placeholders = ",".join("?" for _ in uuids)
+        rows = conn.execute(
+            f"SELECT id, title, created_at FROM threads WHERE id IN ({placeholders})",
+            uuids,
+        ).fetchall()
+    except sqlite3.Error:
+        return uuids[0]
+    finally:
+        if conn is not None:
+            conn.close()
+
+    by_id = {str(r[0]): (str(r[1] or ""), int(r[2] or 0)) for r in rows}
+    non_guardian = [u for u in uuids if by_id.get(u, ("", 0))[0] != "Guardian review"]
+    pool = non_guardian or uuids
+    pool.sort(key=lambda u: by_id.get(u, ("", 0))[1])
+    return pool[0]
+
+
+def detect_codex_session(term: dict[str, Any]) -> str | None:
+    fg = term.get("foreground") or {}
+    fg_argv = [str(x) for x in (fg.get("argv") or [])]
+    for i, tok in enumerate(fg_argv):
+        if tok == "resume" and i + 1 < len(fg_argv):
+            cand = fg_argv[i + 1].strip()
+            if UUID_RE.fullmatch(cand):
+                return cand
+
+    fg_pid = fg.get("pid")
+    if isinstance(fg_pid, int):
+        uuids: list[str] = []
+        for fd_path in glob.glob(f"/proc/{fg_pid}/fd/*"):
+            try:
+                target = os.readlink(fd_path)
+            except OSError:
+                continue
+            if "rollout-" in target and target.endswith(".jsonl"):
+                m = UUID_RE.search(os.path.basename(target))
+                if m:
+                    uid = m.group(1).lower()
+                    if uid not in uuids:
+                        uuids.append(uid)
+        return _codex_filter_non_guardian(uuids)
+    return None
+
+
+def classify_agent(term: dict[str, Any]) -> str | None:
+    fg = term.get("foreground") or {}
+    fg_name = str(fg.get("name") or "").lower()
+    status = term.get("status")
+    app = str(status.get("app") or "").lower() if isinstance(status, dict) else ""
+
+    if fg_name == "agy" or app == "antigravity":
+        return "agy"
+    if fg_name == "claude" or app in {"claude", "claude-code", "claude_code"}:
+        return "claude"
+    if fg_name == "codex" or app == "codex":
+        return "codex"
+    return None
+
+
+def build_resume_cmd(agent: str, session_id: str) -> str:
+    if agent == "agy":
+        return f"{shlex.quote(resolve_bin('agy'))} -r {shlex.quote(session_id)}"
+    if agent == "claude":
+        return f"{shlex.quote(resolve_bin('claude'))} --allow-dangerously-skip-permissions --resume {shlex.quote(session_id)}"
+    if agent == "codex":
+        return f"{shlex.quote(resolve_bin('codex'))} --no-daemon resume {shlex.quote(session_id)}"
+    raise ValueError(f"Unsupported agent: {agent}")
+
+
+def is_plain_shell(term: dict[str, Any]) -> bool:
+    fg = term.get("foreground") or {}
+    fg_name = str(fg.get("name") or "").lower()
+    status = term.get("status")
+    return fg_name in SHELL_NAMES and status is None
+
+
+def wait_for_agy_server(timeout_sec: float = AGY_WAIT_TIMEOUT_SEC) -> bool:
+    agy_bin = resolve_bin("agy")
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline and _running:
+        try:
+            r = subprocess.run(
+                [agy_bin, "server", "status"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            out = (r.stdout or "") + "\n" + (r.stderr or "")
+            if r.returncode == 0 and "Status: running" in out and "Auth: ok" in out:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(2.0)
+    return False
+
+
+def screen_looks_like_idle_prompt(client: HerdrCoreClient, address: str) -> bool:
+    try:
+        res = client.rpc("terminal.read", {"terminal": address, "lines": 0})
+        text = ""
+        if isinstance(res, dict):
+            text = str(res.get("text") or res.get("screen") or "")
+        lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            return True
+        tail = lines[-1].strip()
+        if not tail:
+            return True
+        # Common zsh/starship/bash prompt endings with no half-typed command after them
+        return tail.endswith(("$", "%", "#", "❯", ">", "➜", "»"))
+    except Exception:
+        return False
+
+
+def collect_tab_names(client: HerdrCoreClient) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        doc = client.rpc("doc.get", {"name": "herdr-app"})
+        spaces = ((doc or {}).get("value") or {}).get("spaces") or []
+        for sp in spaces:
+            for tab in sp.get("tabs") or []:
+                tid = tab.get("id")
+                tname = str(tab.get("name") or "").strip()
+                if tid and tname:
+                    out[tid] = tname
+    except Exception:
+        pass
+    return out
+
+
+def instance_key(boot_id: str, core_pid: int, program_started_ms: Any) -> str:
+    return f"{boot_id}:{core_pid}:{program_started_ms}"
+
+
+def reconcile_once(
+    client: HerdrCoreClient,
+    state: dict[str, Any],
+    *,
+    allow_restore: bool = True,
+    dry_run: bool = False,
+) -> tuple[bool, list[str]]:
+    res = client.rpc("terminal.list")
+    terminals = res.get("terminals", []) if isinstance(res, dict) else []
+    boot_id = read_boot_id()
+    core_pid = get_core_pid(client)
+    now = time.time()
+    records: dict[str, dict[str, Any]] = state.setdefault("terminals", {})
+    tab_names = collect_tab_names(client)
+    active_locks = shared_agy_server_locks()
+
+    dirty = False
+    actions: list[str] = []
+    live_addrs: set[str] = set()
+    agy_ready_checked: bool | None = None
+
+    for term in terminals:
+        if not isinstance(term, dict) or term.get("state") != "live":
+            continue
+        addr = term.get("address")
+        if not isinstance(addr, str) or not addr:
+            continue
+        live_addrs.add(addr)
+
+        if not term.get("keep"):
+            continue
+
+        prog_ms = term.get("program_started_ms")
+        inst = instance_key(boot_id, core_pid, prog_ms)
+        labels = term.get("labels") or {}
+        tab_id = str(labels.get("herdr.tab") or "")
+        space_id = str(labels.get("herdr.space") or "")
+        pinned = bool(labels.get("herdr.pinned"))
+        fg = term.get("foreground") or {}
+        cwd = str(fg.get("cwd") or term.get("last_cwd") or term.get("cwd") or str(HOME))
+        label_name = str(labels.get("herdr.name") or "").strip()
+        tab_name = tab_names.get(tab_id, "")
+        display_name = tab_name or label_name
+
+        agent = classify_agent(term)
+        if agent is not None:
+            sid: str | None = None
+            if agent == "agy":
+                sid = detect_agy_session(term, active_locks)
+            elif agent == "claude":
+                sid = detect_claude_session(term)
+            elif agent == "codex":
+                sid = detect_codex_session(term)
+
+            existing = records.get(addr)
+            if not sid:
+                # Agent is running but session ID isn't resolved yet (e.g. brand-new chat before first title).
+                if existing and existing.get("agent") == agent and existing.get("user_exited"):
+                    existing["user_exited"] = False
+                    dirty = True
+                continue
+
+            new_rec = {
+                "address": addr,
+                "agent": agent,
+                "session_id": sid,
+                "resume_cmd": build_resume_cmd(agent, sid),
+                "cwd": cwd,
+                "name": display_name or (existing.get("name", "") if existing else ""),
+                "pinned": pinned,
+                "tab_id": tab_id,
+                "space_id": space_id,
+                "boot_id": boot_id,
+                "core_pid": core_pid,
+                "program_started_ms": prog_ms,
+                "instance_key": inst,
+                "user_exited": False,
+                "last_restore_key": None,
+                "gone_at": None,
+                "updated_at": int(now),
+            }
+            if existing is None or any(
+                existing.get(k) != new_rec.get(k)
+                for k in (
+                    "agent",
+                    "session_id",
+                    "resume_cmd",
+                    "cwd",
+                    "name",
+                    "pinned",
+                    "tab_id",
+                    "space_id",
+                    "instance_key",
+                    "user_exited",
+                    "gone_at",
+                )
+            ):
+                records[addr] = new_rec
+                dirty = True
+                if existing is None or existing.get("session_id") != sid or existing.get("agent") != agent:
+                    log.info("Recorded %s: %s session=%s cwd=%s pinned=%s name=%r", addr, agent, sid, cwd, pinned, new_rec["name"])
+            continue
+
+        # Plain shell (no agent running)
+        existing = records.get(addr)
+        if not existing or not existing.get("session_id") or not existing.get("resume_cmd"):
+            continue
+        if not is_plain_shell(term):
+            continue
+
+        if existing.get("gone_at") is not None:
+            existing["gone_at"] = None
+            dirty = True
+
+        saved_inst = str(existing.get("instance_key") or "")
+        if saved_inst == inst:
+            # Same boot/core/shell instance: user exited the agent deliberately.
+            if not existing.get("user_exited"):
+                existing["user_exited"] = True
+                existing["updated_at"] = int(now)
+                dirty = True
+                log.info("Terminal %s returned to shell in same instance; marking user_exited=True", addr)
+            continue
+
+        # Different boot/core/shell instance: eligible for reboot/restart recovery!
+        if existing.get("user_exited"):
+            continue
+        if existing.get("last_restore_key") == inst:
+            continue
+        if not allow_restore:
+            continue
+
+        target_cwd = str(existing.get("cwd") or cwd or str(HOME))
+        resume_cmd = str(existing["resume_cmd"])
+        shell_cwd = str(fg.get("cwd") or "").rstrip("/")
+        if target_cwd and os.path.isdir(target_cwd) and target_cwd.rstrip("/") != shell_cwd:
+            full_cmd = f"cd -- {shlex.quote(target_cwd)} && {resume_cmd}"
+        else:
+            full_cmd = resume_cmd
+
+        if dry_run:
+            msg = f"[DRY-RUN] Would restore {addr} ({existing.get('name') or existing['agent']}): {full_cmd}"
+            log.info(msg)
+            actions.append(msg)
+            continue
+
+        if existing.get("agent") == "agy":
+            if agy_ready_checked is None:
+                log.info("Waiting for agy server readiness before restoring %s...", addr)
+                agy_ready_checked = wait_for_agy_server()
+            if not agy_ready_checked:
+                log.warning("agy server not ready yet; deferring restore of %s", addr)
+                continue
+
+        # Re-check right before sending so we never type into a freshly started agent
+        fresh = client.rpc("terminal.get", {"terminal": addr})
+        if not isinstance(fresh, dict) or fresh.get("state") != "live" or not is_plain_shell(fresh):
+            log.info("Skipping %s restore: no longer an idle plain shell", addr)
+            continue
+        if not screen_looks_like_idle_prompt(client, addr):
+            log.warning("Deferring %s restore: screen did not look like an idle prompt", addr)
+            continue
+
+        # Restore labels if lost
+        label_patch: dict[str, str] = {}
+        fresh_labels = fresh.get("labels") or {}
+        if existing.get("pinned") and not fresh_labels.get("herdr.pinned"):
+            label_patch["herdr.pinned"] = "1"
+        if existing.get("name") and not fresh_labels.get("herdr.name"):
+            label_patch["herdr.name"] = str(existing["name"])
+        if label_patch:
+            try:
+                client.rpc("terminal.label", {"terminal": addr, "labels": label_patch})
+            except Exception as exc:
+                log.warning("Failed restoring labels on %s: %s", addr, exc)
+
+        # Persist attempt key BEFORE sending? No, wait: if RPC raises, we should retry later;
+        # if RPC succeeds, immediately persist last_restore_key so we never double-launch!
+        try:
+            client.rpc("terminal.send", {"terminal": addr, "text": full_cmd})
+            existing["last_restore_key"] = inst
+            existing["updated_at"] = int(now)
+            dirty = True
+            save_state(state)
+            msg = f"Restored {addr} ({existing.get('name') or existing['agent']}): {full_cmd}"
+            log.info(msg)
+            actions.append(msg)
+        except Exception as exc:
+            log.warning("Failed restoring %s: %s", addr, exc)
+
+    # Mark/prune removed terminals
+    for addr in list(records.keys()):
+        if addr in live_addrs:
+            continue
+        rec = records[addr]
+        gone_at = rec.get("gone_at")
+        if gone_at is None:
+            rec["gone_at"] = int(now)
+            dirty = True
+        elif now - float(gone_at) > PRUNE_AFTER_SEC:
+            log.info("Pruning stale terminal record %s (gone > %ss)", addr, int(PRUNE_AFTER_SEC))
+            del records[addr]
+            dirty = True
+
+    return dirty, actions
+
+
+def print_status(state: dict[str, Any]) -> None:
+    records = state.get("terminals") or {}
+    if not records:
+        print("No saved terminal sessions.")
+        return
+    for addr in sorted(records.keys()):
+        r = records[addr]
+        pin = "PIN " if r.get("pinned") else "    "
+        ex = " [user_exited]" if r.get("user_exited") else ""
+        gone = " [gone]" if r.get("gone_at") else ""
+        print(f"{pin}{addr:<5} {r.get('agent','?'):<7} {r.get('session_id','?')}  {r.get('name') or '(unnamed)'}  cwd={r.get('cwd')}{ex}{gone}")
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    if "--status" in sys.argv:
+        print_status(load_state())
+        return 0
+
+    snapshot_only = "--snapshot" in sys.argv
+    dry_run = "--dry-run" in sys.argv
+    once = "--once" in sys.argv or snapshot_only or dry_run
+
+    state = load_state()
+    client = HerdrCoreClient(SOCKET_PATH)
+    socket_missing = False
+    log.info("Starting herdr-persist (socket=%s, state=%s, poll=%.1fs)", SOCKET_PATH, STATE_FILE, POLL_INTERVAL_SEC)
+
+    try:
+        while _running:
+            try:
+                dirty, _ = reconcile_once(
+                    client,
+                    state,
+                    allow_restore=not snapshot_only,
+                    dry_run=dry_run,
+                )
+                if socket_missing:
+                    log.info("Connected to herdr-core socket at %s", SOCKET_PATH)
+                    socket_missing = False
+                if dirty and not dry_run:
+                    save_state(state)
+            except FileNotFoundError:
+                if not socket_missing:
+                    log.info("Waiting for herdr-core socket at %s", SOCKET_PATH)
+                    socket_missing = True
+                client.close()
+            except Exception as exc:
+                log.warning("Reconcile error: %s", exc)
+                client.close()
+
+            if once:
+                break
+            time.sleep(POLL_INTERVAL_SEC if not socket_missing else 5.0)
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

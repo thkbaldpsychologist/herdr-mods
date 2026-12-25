@@ -1,0 +1,16 @@
+[Unit]
+Description=Herdr Core terminal daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecCondition=/bin/sh -c '! %h/.local/bin/hc server status >/dev/null 2>&1'
+ExecStart=%h/.local/bin/herdr-core serve
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=%h
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

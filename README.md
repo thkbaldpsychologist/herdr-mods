@@ -52,6 +52,10 @@ The mods open each other, so take the whole set unless you want to edit.
 - **Deploys**: `gh`, signed in.
 - **Blocked actions in Approvals**: copy `extras/herdr-denied.sh` to `~/.claude/hooks/` and register it as a
   `PermissionDenied` hook in Claude Code. It only logs.
+- **Persist agent sessions across Linux reboots**: copy `extras/herdr-persist`, `extras/herdr-agy-autotitle`, and
+  `extras/hc-names` to `~/.local/bin/`, and enable the user units under `extras/systemd/` (`herdr-core.service`,
+  `herdr-persist.service`). Kept `herdr-core` terminals automatically resume their `agy`, `claude`, and `codex`
+  sessions after reboot.
 - **The advisor's language and your own rules**: `mods/approvals/owner.js`.
 
 ## What it reads, runs and sends

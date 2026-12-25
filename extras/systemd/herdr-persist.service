@@ -1,0 +1,15 @@
+[Unit]
+Description=Persist and restore Herdr agent sessions across reboots
+After=network-online.target herdr-core.service antigravity-cli-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/herdr-persist
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=%h
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
